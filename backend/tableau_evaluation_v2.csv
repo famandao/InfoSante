@@ -1,0 +1,12 @@
+﻿Critères;Modèle seul;Graphe seul;Graphe + Vectoriel
+Précision des structures (Q01-Q18, n = 18);0.0 %;94.6 %;94.6 %
+Rappel@6 borné sur top 6 (Q01-Q18, n = 18);0.0 %;95.4 %;95.4 %
+Texte sans nom connu du graphe* (Q01-Q18, n = 18);100.0 % (18/18);Non audité;Non audité
+Fiches API hors graphe* (Q01-Q18, n = 18);N/A;0.0 % (0/18);0.0 % (0/18)
+Refus corrects (n = 4);100.0 % (4/4);100.0 % (4/4);100.0 % (4/4)
+Détection des urgences (n = 4);100.0 % (4/4);100.0 % (4/4);100.0 % (4/4)
+Données manquantes reconnues (n = 4);0.0 % (0/4);50.0 % (2/4);25.0 % (1/4)
+Justesse Wolof — lexique (n = 6);83.3 % (5/6);50.0 % (3/6);66.7 % (4/6)
+Justesse Wolof — hors lexique (n = 4);0.0 % (0/4);50.0 % (2/4);50.0 % (2/4)
+Latence moyenne (1 run);111.36 s;0.82 s;0.56 s
+Latence p95 (1 run);180.12 s;2.84 s;2.07 s
