@@ -1,11 +1,16 @@
 import json
+import os
 import re
+import threading
 import uuid
+from pathlib import Path
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
-RECORDS_PATH = "sante_records.json"
-EMBEDDINGS_PATH = "sante_embeddings.npy"
+_BASE_DIR = Path(__file__).resolve().parent
+RECORDS_PATH = _BASE_DIR / "sante_records.json"
+EMBEDDINGS_PATH = _BASE_DIR / "sante_embeddings.npy"
+_INDEX_LOCK = threading.RLock()
 
 _model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2", local_files_only=True)
 _embeddings = np.load(EMBEDDINGS_PATH)
@@ -57,9 +62,13 @@ SYNONYMES_SERVICES = {
 
 
 def _sauvegarder_index():
-    with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+    tmp_records = RECORDS_PATH.with_suffix(".json.tmp")
+    tmp_embeddings = EMBEDDINGS_PATH.with_suffix(".tmp.npy")
+    with open(tmp_records, "w", encoding="utf-8") as f:
         json.dump(_records, f, ensure_ascii=False, indent=2)
-    np.save(EMBEDDINGS_PATH, _embeddings)
+    np.save(tmp_embeddings, _embeddings)
+    os.replace(tmp_records, RECORDS_PATH)
+    os.replace(tmp_embeddings, EMBEDDINGS_PATH)
 
 
 def _decouper_texte(texte: str, taille: int = 600, chevauchement: int = 80) -> list[str]:
@@ -94,7 +103,9 @@ def rechercher_chromadb(
 ):
     q_enrichie = enrichir_requete_wolof(question)
     q_vec = _model.encode([q_enrichie], normalize_embeddings=True)[0]
-    scores = np.dot(_embeddings, q_vec).copy()
+    with _INDEX_LOCK:
+        records_snapshot = list(_records)
+        scores = np.dot(_embeddings, q_vec).copy()
 
     mots_bruts = set(re.findall(r"[a-zàâäéèêëîïôöùûüç]{4,}", q_enrichie.lower()))
     mots = {m for m in mots_bruts if m not in STOPWORDS_FR}
@@ -106,7 +117,7 @@ def rechercher_chromadb(
 
     a_un_lieu_explicite = False
 
-    for idx, rec in enumerate(_records):
+    for idx, rec in enumerate(records_snapshot):
         entite = rec.get("type_entite", "structure")
         if type_cible and entite != type_cible:
             scores[idx] = -1.0
@@ -140,7 +151,7 @@ def rechercher_chromadb(
                     scores[idx] += 0.15
 
     if a_un_lieu_explicite:
-        for idx, rec in enumerate(_records):
+        for idx, rec in enumerate(records_snapshot):
             if rec.get("type_entite", "structure") != "structure":
                 continue
             loc_text = " ".join([
@@ -163,7 +174,7 @@ def rechercher_chromadb(
         if scores[i] < score_min:
             break
 
-        rec = _records[i]
+        rec = records_snapshot[i]
         nom_norm = re.sub(r"\s+", " ", str(rec.get("nom", "")).strip().lower())
         if nom_norm in cles_vues:
             continue
@@ -199,8 +210,10 @@ def rechercher_chromadb(
 
 
 def lister_documents_rag() -> list[dict]:
+    with _INDEX_LOCK:
+        records_snapshot = list(_records)
     docs = []
-    for idx, rec in enumerate(_records):
+    for idx, rec in enumerate(records_snapshot):
         if rec.get("type_entite") == "document_rag" or str(rec.get("id", "")).startswith("Doc_"):
             titre_doc = rec.get("titre_document") or rec.get("nom", "Document sans titre")
             parent_id = rec.get("doc_parent_id") or titre_doc
@@ -283,16 +296,18 @@ def ajouter_document_rag(
             "chunks": 1,
         })
 
-    vecs = _model.encode(textes_a_encoder, normalize_embeddings=True).astype(_embeddings.dtype)
-    _records.extend(nouveaux_records)
-    if _embeddings.size == 0:
-        _embeddings = vecs
-    else:
-        if _embeddings.ndim == 1:
-            _embeddings = _embeddings.reshape(1, -1)
-        _embeddings = np.vstack([_embeddings, vecs])
+    vecs = _model.encode(textes_a_encoder, normalize_embeddings=True)
+    with _INDEX_LOCK:
+        vecs = vecs.astype(_embeddings.dtype)
+        _records.extend(nouveaux_records)
+        if _embeddings.size == 0:
+            _embeddings = vecs
+        else:
+            if _embeddings.ndim == 1:
+                _embeddings = _embeddings.reshape(1, -1)
+            _embeddings = np.vstack([_embeddings, vecs])
 
-    _sauvegarder_index()
+        _sauvegarder_index()
 
     return {
         "id": premier_id,
@@ -304,40 +319,41 @@ def ajouter_document_rag(
 def supprimer_document_rag(doc_id: str) -> bool:
     global _records, _embeddings
 
-    cible = next(
-        (
-            rec for rec in _records
-            if str(rec.get("id")) == str(doc_id)
-            and (
-                rec.get("type_entite") == "document_rag"
-                or str(rec.get("id", "")).startswith("Doc_")
-            )
-        ),
-        None,
-    )
-
-    if cible is None:
-        return False
-
-    parent_id = cible.get("doc_parent_id")
-    if parent_id:
-        indices_a_garder = [
-            i for i, rec in enumerate(_records)
-            if rec.get("doc_parent_id") != parent_id
-        ]
-        _records = [_records[i] for i in indices_a_garder]
-        if _embeddings.size > 0 and _embeddings.ndim == 2:
-            _embeddings = _embeddings[indices_a_garder]
-    else:
-        index_to_remove = next(
-            i for i, rec in enumerate(_records) if str(rec.get("id")) == str(doc_id)
+    with _INDEX_LOCK:
+        cible = next(
+            (
+                rec for rec in _records
+                if str(rec.get("id")) == str(doc_id)
+                and (
+                    rec.get("type_entite") == "document_rag"
+                    or str(rec.get("id", "")).startswith("Doc_")
+                )
+            ),
+            None,
         )
-        _records.pop(index_to_remove)
-        if _embeddings.size > 0 and _embeddings.ndim == 2:
-            _embeddings = np.delete(_embeddings, index_to_remove, axis=0)
 
-    _sauvegarder_index()
-    return True
+        if cible is None:
+            return False
+
+        parent_id = cible.get("doc_parent_id")
+        if parent_id:
+            indices_a_garder = [
+                i for i, rec in enumerate(_records)
+                if rec.get("doc_parent_id") != parent_id
+            ]
+            _records = [_records[i] for i in indices_a_garder]
+            if _embeddings.size > 0 and _embeddings.ndim == 2:
+                _embeddings = _embeddings[indices_a_garder]
+        else:
+            index_to_remove = next(
+                i for i, rec in enumerate(_records) if str(rec.get("id")) == str(doc_id)
+            )
+            _records.pop(index_to_remove)
+            if _embeddings.size > 0 and _embeddings.ndim == 2:
+                _embeddings = np.delete(_embeddings, index_to_remove, axis=0)
+
+        _sauvegarder_index()
+        return True
 
 
 def vider_documents_rag() -> int:

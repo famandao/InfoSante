@@ -1,7 +1,10 @@
+import math
 import uuid
 import sqlite3
 from typing import Optional
+from urllib.parse import urlparse
 
+import requests
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -17,7 +20,7 @@ from auth import (
     normalize_email,
     require_roles,
 )
-from config import ONTOLOGY
+from config import ALLOWED_STRUCTURE_TYPES, OLLAMA_URL, ONTOLOGY
 from nlp_utils import clean_text, valid_id, sparql_literal, slug_id
 from graph_rag import (
     execute_sparql,
@@ -31,7 +34,7 @@ from rag import (
     ajouter_document_rag,
     supprimer_document_rag,
 )
-from routers.chat_router import get_stats
+from routers.chat_router import get_stats, invalidate_services_cache
 
 router = APIRouter(prefix="/admin", tags=["Administration"])
 
@@ -53,6 +56,35 @@ class AdminUserUpdate(BaseModel):
     password: Optional[str] = Field(default=None, min_length=12, max_length=128)
     role: Optional[str] = None
     active: Optional[bool] = None
+
+
+def _validate_structure_type(raw_type) -> str:
+    type_st = clean_text(raw_type) or "PosteSante"
+    if type_st not in ALLOWED_STRUCTURE_TYPES:
+        raise HTTPException(status_code=400, detail="Type de structure invalide.")
+    return type_st
+
+
+def _parse_coord(value, label: str) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        num = float(str(value).replace(",", ".").strip())
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"{label} invalide.") from exc
+    if not math.isfinite(num):
+        raise HTTPException(status_code=400, detail=f"{label} invalide.")
+    return num
+
+
+def _check_ollama_online() -> bool:
+    try:
+        parsed = urlparse(OLLAMA_URL)
+        base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "http://localhost:11434"
+        resp = requests.get(f"{base}/api/tags", timeout=1.5)
+        return resp.ok
+    except Exception:
+        return False
 
 
 def _sparql_count(query: str) -> int:
@@ -95,13 +127,19 @@ def admin_stats():
     """
     loc_count = _sparql_count(q_loc)
 
+    with connect_database() as connection:
+        admins_count = int(
+            connection.execute("SELECT COUNT(*) FROM users WHERE active = 1").fetchone()[0]
+        )
+
     return {
         "structures": total_structures,
         "programmes": programmes_count,
         "services": services_count,
         "localisations": loc_count,
         "documents_rag": len(lister_documents_rag()),
-        "administrateurs": 1,
+        "administrateurs": admins_count,
+        "ollama_online": _check_ollama_online(),
     }
 
 
@@ -119,14 +157,14 @@ def admin_add_structure(data: dict):
         raise HTTPException(status_code=400, detail="Le nom de la structure est obligatoire.")
 
     sid = f"Struct_{uuid.uuid4().hex[:8]}"
-    type_st = clean_text(data.get("type_structure")) or "PosteSante"
+    type_st = _validate_structure_type(data.get("type_structure"))
     reg = clean_text(data.get("region")) or "Dakar"
     dep = clean_text(data.get("departement")) or reg
     com = clean_text(data.get("commune")) or dep
     contact = clean_text(data.get("contact"))
     horaires = clean_text(data.get("horaires"))
-    lat = data.get("latitude")
-    lon = data.get("longitude")
+    lat = _parse_coord(data.get("latitude"), "Latitude")
+    lon = _parse_coord(data.get("longitude"), "Longitude")
     services_list = data.get("services") or []
 
     reg_id = slug_id("Reg", reg)
@@ -138,11 +176,11 @@ def admin_add_structure(data: dict):
         extra_triples.append(f'sante:{sid} sante:telephone "{sparql_literal(contact)}" .')
     if horaires:
         extra_triples.append(f'sante:{sid} sante:horaires "{sparql_literal(horaires)}" .')
-    if lat is not None and lat != "":
+    if lat is not None:
         extra_triples.append(
             f'sante:{sid} sante:latitude "{lat}"^^<http://www.w3.org/2001/XMLSchema#decimal> .'
         )
-    if lon is not None and lon != "":
+    if lon is not None:
         extra_triples.append(
             f'sante:{sid} sante:longitude "{lon}"^^<http://www.w3.org/2001/XMLSchema#decimal> .'
         )
@@ -176,6 +214,7 @@ def admin_add_structure(data: dict):
     }}
     """
     execute_sparql_update(update_query)
+    invalidate_services_cache()
     return {"success": True, "id": sid}
 
 
@@ -191,45 +230,19 @@ def admin_edit_structure(sid: str, data: dict):
     if not nom:
         raise HTTPException(status_code=400, detail="Le nom de la structure est obligatoire.")
 
-    type_st = clean_text(data.get("type_structure")) or "PosteSante"
+    type_st = _validate_structure_type(data.get("type_structure"))
     reg = clean_text(data.get("region")) or "Dakar"
     dep = clean_text(data.get("departement")) or reg
     com = clean_text(data.get("commune")) or dep
     contact = clean_text(data.get("contact"))
     horaires = clean_text(data.get("horaires"))
-    lat = data.get("latitude")
-    lon = data.get("longitude")
+    lat = _parse_coord(data.get("latitude"), "Latitude")
+    lon = _parse_coord(data.get("longitude"), "Longitude")
     services_list = data.get("services") or []
 
     reg_id = slug_id("Reg", reg)
     dep_id = slug_id("Dep", dep)
     com_id = slug_id("Com", com)
-
-    delete_query = f"""
-    PREFIX sante: <{ONTOLOGY}>
-    DELETE {{
-        sante:{sid} sante:nomStructure ?oldNom ;
-                    sante:categorieOfficielle ?oldCat ;
-                    sante:telephone ?oldTel ;
-                    sante:horaires ?oldHor ;
-                    sante:estSitueeDans ?oldCom ;
-                    sante:latitude ?oldLat ;
-                    sante:longitude ?oldLon ;
-                    sante:offreService ?oldSrv .
-    }}
-    WHERE {{
-        sante:{sid} ?p ?o .
-        OPTIONAL {{ sante:{sid} sante:nomStructure ?oldNom . }}
-        OPTIONAL {{ sante:{sid} sante:categorieOfficielle ?oldCat . }}
-        OPTIONAL {{ sante:{sid} sante:telephone ?oldTel . }}
-        OPTIONAL {{ sante:{sid} sante:horaires ?oldHor . }}
-        OPTIONAL {{ sante:{sid} sante:estSitueeDans ?oldCom . }}
-        OPTIONAL {{ sante:{sid} sante:latitude ?oldLat . }}
-        OPTIONAL {{ sante:{sid} sante:longitude ?oldLon . }}
-        OPTIONAL {{ sante:{sid} sante:offreService ?oldSrv . }}
-    }}
-    """
-    execute_sparql_update(delete_query)
 
     insert_triples = [
         f'sante:{reg_id} a sante:Region ; rdfs:label "{sparql_literal(reg)}" .',
@@ -245,11 +258,11 @@ def admin_edit_structure(sid: str, data: dict):
         insert_triples.append(f'sante:{sid} sante:telephone "{sparql_literal(contact)}" .')
     if horaires:
         insert_triples.append(f'sante:{sid} sante:horaires "{sparql_literal(horaires)}" .')
-    if lat is not None and lat != "":
+    if lat is not None:
         insert_triples.append(
             f'sante:{sid} sante:latitude "{lat}"^^<http://www.w3.org/2001/XMLSchema#decimal> .'
         )
-    if lon is not None and lon != "":
+    if lon is not None:
         insert_triples.append(
             f'sante:{sid} sante:longitude "{lon}"^^<http://www.w3.org/2001/XMLSchema#decimal> .'
         )
@@ -267,14 +280,38 @@ def admin_edit_structure(sid: str, data: dict):
                 f'sante:{srv_id} a sante:ServiceSante ; rdfs:label "{sparql_literal(srv_clean)}" .'
             )
 
-    insert_query = f"""
-    PREFIX sante: <{ONTOLOGY}>
+    atomic_update_query = f"""
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-    INSERT DATA {{
+    PREFIX sante: <{ONTOLOGY}>
+    DELETE {{
+        sante:{sid} rdf:type ?oldType ;
+                    sante:nomStructure ?oldNom ;
+                    sante:categorieOfficielle ?oldCat ;
+                    sante:telephone ?oldTel ;
+                    sante:horaires ?oldHor ;
+                    sante:estSitueeDans ?oldCom ;
+                    sante:latitude ?oldLat ;
+                    sante:longitude ?oldLon ;
+                    sante:offreService ?oldSrv .
+    }}
+    INSERT {{
         {" ".join(insert_triples)}
     }}
+    WHERE {{
+        OPTIONAL {{ sante:{sid} rdf:type ?oldType . }}
+        OPTIONAL {{ sante:{sid} sante:nomStructure ?oldNom . }}
+        OPTIONAL {{ sante:{sid} sante:categorieOfficielle ?oldCat . }}
+        OPTIONAL {{ sante:{sid} sante:telephone ?oldTel . }}
+        OPTIONAL {{ sante:{sid} sante:horaires ?oldHor . }}
+        OPTIONAL {{ sante:{sid} sante:estSitueeDans ?oldCom . }}
+        OPTIONAL {{ sante:{sid} sante:latitude ?oldLat . }}
+        OPTIONAL {{ sante:{sid} sante:longitude ?oldLon . }}
+        OPTIONAL {{ sante:{sid} sante:offreService ?oldSrv . }}
+    }}
     """
-    execute_sparql_update(insert_query)
+    execute_sparql_update(atomic_update_query)
+    invalidate_services_cache()
     return {"success": True}
 
 
@@ -286,6 +323,7 @@ def admin_del_structure(sid: str):
     if not valid_id(sid):
         raise HTTPException(status_code=400, detail="Identifiant invalide.")
     execute_sparql_update(f"PREFIX sante: <{ONTOLOGY}> DELETE WHERE {{ sante:{sid} ?p ?o . }}")
+    invalidate_services_cache()
     return {"success": True}
 
 
@@ -339,6 +377,7 @@ def admin_add_service(data: dict):
     }}
     """
     execute_sparql_update(q)
+    invalidate_services_cache()
     return {"success": True, "id": srv_id}
 
 
@@ -371,6 +410,7 @@ def admin_edit_service(srv_id: str, data: dict):
     }}
     """
     execute_sparql_update(q)
+    invalidate_services_cache()
     return {"success": True, "id": srv_id}
 
 
@@ -387,6 +427,7 @@ def admin_del_service(srv_id: str):
     execute_sparql_update(
         f"PREFIX sante: <{ONTOLOGY}> DELETE WHERE {{ sante:{srv_id} ?p ?o . }}"
     )
+    invalidate_services_cache()
     return {"success": True, "deleted": srv_id}
 
 
@@ -470,6 +511,9 @@ def admin_edit_programme(prog_id: str, data: dict):
 def admin_del_programme(prog_id: str):
     if not valid_id(prog_id):
         raise HTTPException(status_code=400, detail="Identifiant invalide.")
+    execute_sparql_update(
+        f"PREFIX sante: <{ONTOLOGY}> DELETE WHERE {{ ?st sante:participeA sante:{prog_id} . }}"
+    )
     execute_sparql_update(f"PREFIX sante: <{ONTOLOGY}> DELETE WHERE {{ sante:{prog_id} ?p ?o . }}")
     return {"success": True}
 

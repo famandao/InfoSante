@@ -1,4 +1,8 @@
 fastapi
 uvicorn
 requests
+python-dotenv
+pydantic
 argon2-cffi>=23.1.0
+numpy
+sentence-transformers
